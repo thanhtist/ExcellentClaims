@@ -31,7 +31,7 @@ subprojects {
     }
 
     dependencies {
-        compileOnly("su.nightexpress.nightcore:main:2.16.2")
+        compileOnly("su.nightexpress.nightcore:main:2.16.5")
         compileOnly("io.papermc.paper:paper-api:26.1.2.build.+")
     }
 
