@@ -23,12 +23,13 @@ jobs:
         with:
           gradle-version: '9.4.1'
 
-      - name: Đổi phiên bản nightcore
+      - name: Sửa phiên bản nightcore và thêm kho thư viện
         env:
           NC: ${{ inputs.nightcore }}
         run: |
           sed -i -E "s/(su\.nightexpress\.nightcore:main:)[0-9.]+/\1$NC/" build.gradle.kts
-          grep "nightcore:main" build.gradle.kts
+          sed -i '/mavenCentral()/a\        maven("https://repo.codemc.io/repository/maven-releases/")\n        maven("https://repo.dmulloy2.net/repository/public/")' build.gradle.kts
+          cat build.gradle.kts
 
       - run: gradle clean build
 
