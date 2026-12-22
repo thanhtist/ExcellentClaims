@@ -29,7 +29,15 @@ jobs:
         run: |
           sed -i -E "s/(su\.nightexpress\.nightcore:main:)[0-9.]+/\1$NC/" build.gradle.kts
           sed -i '/mavenCentral()/a\        maven("https://repo.codemc.io/repository/maven-releases/")\n        maven("https://repo.dmulloy2.net/repository/public/")' build.gradle.kts
-          cat build.gradle.kts
+
+      - name: Vá TypeReference cho nightcore 2.17.2
+        run: |
+          R=module-rules/src/main/java/su/nightexpress/excellentclaims/rules
+          S=core/src/main/java/su/nightexpress/excellentclaims/core/rule/StoredRule.java
+          sed -i '/import .*TypeReference;/d; /TypeReference<StoredRule/,+2d' $S
+          sed -i '/StandardFilterTypes/d; s/register(StoredRule\.TYPE,/register((Class) StoredRule.class,/' $R/RulesCodecsRegistrar.java
+          rm $R/filter/codec/StandardFilterTypes.java
+          git diff --stat
 
       - run: gradle clean build
 
