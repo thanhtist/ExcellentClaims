@@ -1,20 +1,124 @@
-name: Build
+name: Build ExcellentClaims
 
 on:
   workflow_dispatch:
     inputs:
       nightcore:
         description: 'Phiên bản nightcore để build'
-        required: true
+        required: false
         default: '2.16.4'
+      force_build:
+        description: 'Bắt buộc build lại dù không có bản cập nhật mới'
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Chạy tự động vào lúc 00:00 Thứ Hai hàng tuần giờ VN (UTC+7), tức 17:00 Chủ Nhật UTC
+    - cron: '0 17 * * 0'
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      has_update: ${{ steps.check.outputs.has_update }}
+      latest_sha: ${{ steps.check.outputs.latest_sha }}
 
-      - uses: actions/setup-java@v4
+    steps:
+      - name: Checkout repo hiện tại
+        uses: actions/checkout@v4
+
+      - name: Kiểm tra bản cập nhật từ tác giả (nulli0n/ExcellentClaims)
+        id: check
+        shell: python
+        env:
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+        run: |
+          import json, os, subprocess
+
+          out = subprocess.check_output(
+              ["git", "ls-remote", "https://github.com/nulli0n/ExcellentClaims.git", "refs/heads/master"],
+              text=True,
+          ).strip()
+          latest_sha = out.split()[0] if out else ""
+          if not latest_sha:
+              raise SystemExit("❌ Không lấy được commit mới nhất từ nulli0n/ExcellentClaims")
+
+          last_sha = ""
+          if os.path.exists("last-build.json"):
+              with open("last-build.json", "r", encoding="utf-8") as f:
+                  last_sha = json.load(f).get("commit", "")
+
+          has_update = (not last_sha) or (not latest_sha.startswith(last_sha))
+          force_build = os.environ.get("FORCE_BUILD", "false").lower() == "true"
+          should_build = has_update or force_build
+
+          print(f"Last built upstream commit: {last_sha or 'none'}")
+          print(f"Upstream HEAD:              {latest_sha}")
+          print(f"Has update:                 {has_update}")
+          print(f"Should build:               {should_build}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"should_build={'true' if should_build else 'false'}\n")
+              f.write(f"has_update={'true' if has_update else 'false'}\n")
+              f.write(f"latest_sha={latest_sha}\n")
+
+      - name: Thông báo Discord khi không có bản cập nhật mới
+        if: steps.check.outputs.should_build == 'false'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          LATEST_SHA: ${{ steps.check.outputs.latest_sha }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK" ]; then
+            echo "ℹ️ Không có thay đổi mới từ tác giả (commit: ${LATEST_SHA:0:7}), bỏ qua build."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os
+          short_sha = os.environ["LATEST_SHA"][:7]
+          payload = {
+              "content": (
+                  "ℹ️ **ExcellentClaims** — Không có thay đổi mới từ tác giả "
+                  f"(commit hiện tại: `{short_sha}`), nên không tiến hành build tuần này."
+              )
+          }
+          with open("no_update.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False)
+          PY
+          curl -sS -H "Content-Type: application/json" -X POST -d @no_update.json "$DISCORD_WEBHOOK"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo hiện tại
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Đồng bộ bản cập nhật từ tác giả (nulli0n/ExcellentClaims)
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/nulli0n/ExcellentClaims.git || true
+          git fetch upstream master
+          git merge --no-edit upstream/master
+
+          UPSTREAM_FULL=$(git rev-parse upstream/master)
+          UPSTREAM_SHORT=$(git rev-parse --short upstream/master)
+          UPSTREAM_MSG=$(git log -1 --pretty=%s upstream/master | cut -c 1-150)
+
+          echo "commit_full=$UPSTREAM_FULL" >> $GITHUB_OUTPUT
+          echo "commit_hash=$UPSTREAM_SHORT" >> $GITHUB_OUTPUT
+          echo "commit_msg=$UPSTREAM_MSG" >> $GITHUB_OUTPUT
+
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '25'
@@ -25,7 +129,7 @@ jobs:
 
       - name: Sửa phiên bản nightcore và thêm kho thư viện
         env:
-          NC: ${{ inputs.nightcore }}
+          NC: ${{ inputs.nightcore || '2.16.4' }}
         run: |
           sed -i -E "s/(su\.nightexpress\.nightcore:main:)[0-9.]+/\1$NC/" build.gradle.kts
           sed -i '/mavenCentral()/a\        maven("https://repo.codemc.io/repository/maven-releases/")\n        maven("https://repo.dmulloy2.net/repository/public/")' build.gradle.kts
@@ -34,15 +138,90 @@ jobs:
         run: |
           R=module-rules/src/main/java/su/nightexpress/excellentclaims/rules
           S=core/src/main/java/su/nightexpress/excellentclaims/core/rule/StoredRule.java
-          sed -i '/import .*TypeReference;/d; /TypeReference<StoredRule/,+2d' $S
-          sed -i '/StandardFilterTypes/d; s/register(StoredRule\.TYPE,/register((Class) StoredRule.class,/' $R/RulesCodecsRegistrar.java
-          rm $R/filter/codec/StandardFilterTypes.java
+          if [ -f "$S" ]; then
+            sed -i '/import .*TypeReference;/d; /TypeReference<StoredRule/,+2d' "$S"
+          fi
+          if [ -f "$R/RulesCodecsRegistrar.java" ]; then
+            sed -i '/StandardFilterTypes/d; s/register(StoredRule\.TYPE,/register((Class) StoredRule.class,/' "$R/RulesCodecsRegistrar.java"
+          fi
+          rm -f "$R/filter/codec/StandardFilterTypes.java"
           git diff --stat
 
-      - run: gradle clean build
+      - name: Build JAR
+        run: gradle clean build
+
+      - name: Chuẩn bị file JAR & thông tin Release
+        id: prep
+        run: |
+          JAR_PATH=$(find plugin/build/libs -maxdepth 1 -type f -name "*-premium.jar" | head -n 1)
+          if [ -z "$JAR_PATH" ]; then
+            echo "❌ Không tìm thấy file JAR premium!"
+            exit 1
+          fi
+          BUILD_TAG="build-${{ steps.sync.outputs.commit_hash }}-$(date +'%Y%m%d%H%M')"
+          echo "jar_file=$JAR_PATH" >> $GITHUB_OUTPUT
+          echo "tag_name=$BUILD_TAG" >> $GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
         with:
           name: ExcellentClaims-premium
           path: plugin/build/libs/*-premium.jar
           if-no-files-found: error
+
+      - name: Đăng tải file JAR lên GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag_name }}
+          name: "ExcellentClaims - ${{ steps.sync.outputs.commit_hash }}"
+          body: |
+            Bản cập nhật upstream commit: `${{ steps.sync.outputs.commit_hash }}`
+            Nội dung: ${{ steps.sync.outputs.commit_msg }}
+          files: ${{ steps.prep.outputs.jar_file }}
+
+      - name: Gửi file JAR về Discord (nếu có webhook)
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          COMMIT_HASH: ${{ steps.sync.outputs.commit_hash }}
+          COMMIT_MSG: ${{ steps.sync.outputs.commit_msg }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK" ]; then exit 0; fi
+          python3 - <<'PY'
+          import json, os
+          payload = {
+              "content": (
+                  "✅ **ExcellentClaims** đã build xong!\n"
+                  f"🔹 **Bản cập nhật:** `{os.environ['COMMIT_HASH']}` - {os.environ['COMMIT_MSG']}"
+              )
+          }
+          with open("discord_payload.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False)
+          PY
+          curl -sS -F "payload_json=<discord_payload.json;type=application/json" \
+               -F "file1=@${{ steps.prep.outputs.jar_file }}" \
+               "$DISCORD_WEBHOOK"
+
+      - name: Cập nhật nhánh master & last-build.json vào repo
+        env:
+          COMMIT_FULL: ${{ steps.sync.outputs.commit_full }}
+          COMMIT_HASH: ${{ steps.sync.outputs.commit_hash }}
+          COMMIT_MSG: ${{ steps.sync.outputs.commit_msg }}
+        run: |
+          git checkout -- .
+          git clean -fd
+          python3 - <<'PY'
+          import datetime, json, os
+          data = {
+              "commit": os.environ["COMMIT_FULL"],
+              "short_commit": os.environ["COMMIT_HASH"],
+              "message": os.environ["COMMIT_MSG"],
+              "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open("last-build.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+          git add last-build.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update ExcellentClaims to ${COMMIT_HASH}"
+          fi
+          git push origin master
